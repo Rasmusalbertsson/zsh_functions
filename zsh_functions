@@ -1,0 +1,349 @@
+# coder - quickly open project directories in VS Code using fzf
+coder() {
+    local base_dir="${CODE_DIR:-$HOME/code}"
+    local selected
+
+    [[ -d "$base_dir" ]] || {
+        echo "Project directory not found: $base_dir"
+        return 1
+    }
+
+    selected=$(find "$base_dir" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort | fzf)
+
+    if [[ -n "$selected" ]]; then
+        cd "$base_dir/$selected" || return
+        (code . >/dev/null 2>&1 &!)
+    fi
+}
+
+# opend - interactively browse directories and open one with the default app
+opend() {
+    local current="$PWD"
+    local key selected target
+
+    while true; do
+        selected=$(
+            {
+                [[ "$current" != "/" ]] && echo ".."
+                find "$current" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort
+            } | fzf \
+                --prompt="$current/ > " \
+                --header="Alt+O = open folder | Enter = go into folder | Esc = cancel" \
+                --expect=alt-o,enter
+        )
+
+        [[ -z "$selected" ]] && return
+
+        key=$(echo "$selected" | head -n1)
+        selected=$(echo "$selected" | tail -n1)
+
+        [[ -z "$selected" ]] && continue
+
+        if [[ "$selected" == ".." ]]; then
+            target=$(dirname "$current")
+        else
+            target="$current/$selected"
+        fi
+
+        if [[ "$key" == "enter" ]]; then
+            current="$target"
+        elif [[ "$key" == "alt-o" ]]; then
+            xdg-open "$target" >/dev/null 2>&1 &!
+            return
+        fi
+    done
+}
+
+# portkill - list listening ports and kill the selected one
+portkill() {
+    local port="$1"
+    local line pid
+
+    if [[ -n "$port" ]]; then
+        pid=$(sudo lsof -tiTCP:"$port" -sTCP:LISTEN)
+
+        if [[ -z "$pid" ]]; then
+            echo "No listening process found on port $port"
+            return 1
+        fi
+
+        echo "$pid" | xargs sudo kill
+        echo "Closed port $port (PID: $pid)"
+        return
+    fi
+
+    sudo -v || return 1
+
+    line=$(
+        {
+            awk 'BEGIN {
+                green="\033[92m"
+                reset="\033[0m"
+                printf green "%-8s %-8s %-15s %-10s %-10s %s\n" reset, "PORT", "PID", "PROGRAM", "CATEGORY", "TYPE", "ADDRESS"
+            }'
+
+            sudo lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | \
+            awk '
+            BEGIN {
+                red="\033[31m"
+                blue="\033[34m"
+                gray="\033[37m"
+                reset="\033[0m"
+            }
+            NR>1 {
+                split($9,a,":")
+                port=a[length(a)]
+                prog=$1
+                addr=$9
+                typ="TCP"
+                cat="OTHER"
+                cat_color=cat
+
+                if (prog == "docker-pr" || prog == "docker-proxy") {
+                    cat="DOCKER"
+                    cat_color=blue cat reset
+                } else if (prog == "systemd-r" || prog == "systemd-resolved" || prog == "cupsd" || prog == "fctdns") {
+                    cat="SYSTEM"
+                    cat_color=red cat reset
+                } else if (addr ~ /127\.0\.0\.1/ || addr ~ /\[::1\]/) {
+                    cat="LOCAL"
+                    cat_color=gray cat reset
+                } else if (prog == "node" || prog == "code" || prog == "python" || prog == "ollama") {
+                    cat="DEV"
+                    cat_color=cat
+                }
+
+                printf "%-8s %-8s %-15s %-19s %-10s %s\n", port, $2, prog, cat_color, typ, addr
+            }' | sort -n
+        } | fzf \
+            --ansi \
+            --layout=reverse \
+            --header-lines=1 \
+            --prompt="Select port to kill > " \
+            --header="Enter = kill selected port | Esc = cancel"
+    )
+
+    [[ -z "$line" ]] && return
+    [[ "$line" == PORT* ]] && return
+
+    port=$(echo "$line" | awk '{print $1}')
+    pid=$(echo "$line" | awk '{print $2}')
+
+    sudo kill "$pid" && echo "Closed port $port (PID: $pid)"
+}
+
+# dockerkill - stop a container by name or ID, or select one interactively
+dockerkill() {
+    local target="$1"
+    local line id name
+
+    if [[ -n "$target" ]]; then
+        docker stop "$target"
+        return
+    fi
+
+    line=$(
+        {
+            printf "%-14s %-22s %-28s %-20s %s\n" "CONTAINER ID" "NAME" "IMAGE" "STATUS" "PORTS"
+            docker ps --format '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}' | \
+            awk -F '\t' '{
+                printf "%-14s %-22s %-28s %-20s %s\n", $1, $2, $3, $4, $5
+            }'
+        } | fzf \
+            --layout=reverse \
+            --header-lines=1 \
+            --prompt="Select container to stop > " \
+            --header="Enter = stop selected container | Esc = cancel"
+    )
+
+    [[ -z "$line" ]] && return
+    [[ "$line" == CONTAINER* ]] && return
+
+    id=$(echo "$line" | awk '{print $1}')
+    name=$(echo "$line" | awk '{print $2}')
+
+    docker stop "$id" && echo "Stopped container: $name ($id)"
+}
+
+# weather - show a quick weather forecast
+weather() {
+    curl "wttr.in/$1"
+}
+
+# copypath - copy the absolute path of a file or directory to the clipboard
+copypath() {
+    local target="${1:-$PWD}"
+    local fullpath
+
+    fullpath=$(realpath "$target") || return 1
+
+    if command -v xclip >/dev/null 2>&1; then
+        printf "%s" "$fullpath" | xclip -selection clipboard
+        echo "Copied: $fullpath"
+    elif command -v wl-copy >/dev/null 2>&1; then
+        printf "%s" "$fullpath" | wl-copy
+        echo "Copied: $fullpath"
+    else
+        echo "No clipboard tool found. Install xclip or wl-clipboard."
+        return 1
+    fi
+}
+
+# npmclean - remove node_modules and package-lock.json, then reinstall
+npmclean() {
+    local dir="${1:-.}"
+
+    if [[ ! -d "$dir" ]]; then
+        echo "Directory not found: $dir"
+        return 1
+    fi
+
+    cd "$dir" || return 1
+
+    rm -rf node_modules package-lock.json
+    npm install
+}
+
+# yarnclean - remove node_modules and yarn.lock, then reinstall
+yarnclean() {
+    local dir="${1:-.}"
+
+    if [[ ! -d "$dir" ]]; then
+        echo "Directory not found: $dir"
+        return 1
+    fi
+
+    cd "$dir" || return 1
+
+    rm -rf node_modules yarn.lock
+    yarn install
+}
+
+# dockerlogs - show and colorize logs for a selected or named container
+dockerlogs() {
+    local container="$1"
+    local line
+    local -a rows
+
+    if [[ -z "$container" ]]; then
+        rows=("${(@f)$(docker ps --format '{{.Names}}\t{{.Image}}\t{{.Status}}' 2>/dev/null)}")
+
+        if (( ${#rows[@]} == 0 )); then
+            echo "No running containers found."
+            return 1
+        fi
+
+        line=$(
+            {
+                printf "%-30s %-30s %s\n" "NAME" "IMAGE" "STATUS"
+                printf '%s\n' "${rows[@]}" | awk -F '\t' '{ printf "%-30s %-30s %s\n", $1, $2, $3 }'
+            } | fzf \
+                --layout=reverse \
+                --header-lines=1 \
+                --prompt="Select container > " \
+                --header="Enter = show logs | Esc = cancel"
+        )
+
+        [[ -z "$line" ]] && return
+
+        container=$(echo "$line" | awk '{print $1}')
+    fi
+
+    if ! docker inspect "$container" >/dev/null 2>&1; then
+        echo "Error: Container '$container' not found."
+        return 1
+    fi
+
+    echo
+    echo "Watching logs for container '$container'..."
+    echo "Press Ctrl+C to stop."
+    echo
+
+    docker logs --tail 50 --follow "$container" 2>&1 | while IFS= read -r line; do
+        if echo "$line" | grep -Eqi 'error|exception|fatal|critical|failed'; then
+            printf '\033[31m%s\033[0m\n' "$line"
+        elif echo "$line" | grep -Eqi 'warning|warn'; then
+            printf '\033[33m%s\033[0m\n' "$line"
+        elif echo "$line" | grep -Eqi 'info|debug'; then
+            printf '\033[34m%s\033[0m\n' "$line"
+        elif echo "$line" | grep -Eqi 'success|ok|started|ready'; then
+            printf '\033[32m%s\033[0m\n' "$line"
+        else
+            echo "$line"
+        fi
+    done
+}
+
+# dockerinspect - inspect containers and update restart policy interactively
+dockerinspect() {
+    local choice policy container_id container_name current_policy
+    local -a rows
+
+    rows=("${(@f)$(docker ps -aq | while read -r id; do
+        [[ -z "$id" ]] && continue
+        docker inspect -f '{{.Id}}|{{.Name}}|{{.HostConfig.RestartPolicy.Name}}' "$id" 2>/dev/null
+    done)}")
+
+    if (( ${#rows[@]} == 0 )); then
+        echo "No containers found."
+        return 1
+    fi
+
+    echo "Containers:"
+    echo
+
+    local i=1
+    local row
+    for row in "${rows[@]}"; do
+        container_id="${row%%|*}"
+        row="${row#*|}"
+        container_name="${row%%|*}"
+        current_policy="${row##*|}"
+        container_name="${container_name#/}"
+
+        printf " [%d] %-25s restart: %s\n" "$i" "$container_name" "${current_policy:-no}"
+        ((i++))
+    done
+
+    echo
+    read "choice?Select container [1-${#rows[@]}]: "
+
+    if [[ ! "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#rows[@]} )); then
+        echo "Invalid selection."
+        return 1
+    fi
+
+    row="${rows[$choice]}"
+    container_id="${row%%|*}"
+    row="${row#*|}"
+    container_name="${row%%|*}"
+    current_policy="${row##*|}"
+    container_name="${container_name#/}"
+
+    echo
+    echo "Selected container: $container_name"
+    echo "Current policy: ${current_policy:-no}"
+    echo
+    echo "Choose a new restart policy:"
+    echo " [1] no"
+    echo " [2] on-failure"
+    echo " [3] unless-stopped"
+    echo " [4] always"
+    echo
+
+    read "policy?Your choice [1-4]: "
+
+    case "$policy" in
+        1) policy="no" ;;
+        2) policy="on-failure" ;;
+        3) policy="unless-stopped" ;;
+        4) policy="always" ;;
+        *)
+            echo "Invalid selection."
+            return 1
+            ;;
+    esac
+
+    docker update --restart="$policy" "$container_id" >/dev/null && \
+    echo "Done: $container_name -> $policy"
+}
